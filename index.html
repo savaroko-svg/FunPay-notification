@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>FunPay Уведомления</title>
+<style>
+:root{--bg:#11161d;--panel:#19212b;--line:#2a3441;--text:#e9edf3;--mute:#8b97a8;--acc:#ff8a3d;--ok:#4cc38a;--err:#ff6b6b}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{background:var(--bg);color:var(--text);font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column;padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
+header{display:flex;align-items:center;justify-content:space-between;padding:14px 16px 8px}
+h1{font-size:20px;font-weight:700;letter-spacing:.2px}
+#st{font-size:13px;color:var(--mute);display:flex;align-items:center;gap:6px}
+#st i{width:8px;height:8px;border-radius:50%;background:var(--mute)}
+#st.ok i{background:var(--ok)}#st.err i{background:var(--err)}
+nav{display:flex;gap:4px;padding:0 12px;border-bottom:1px solid var(--line)}
+nav button{flex:1;background:none;border:0;border-bottom:3px solid transparent;color:var(--mute);padding:12px 4px;font:inherit;font-weight:600}
+nav button.on{color:var(--text);border-color:var(--acc)}
+main{flex:1;overflow-y:auto;padding:12px}
+.item{background:var(--panel);border-left:3px solid var(--line);border-radius:6px;padding:10px 12px;margin-bottom:8px}
+.item.unread{border-color:var(--acc)}
+.top{display:flex;justify-content:space-between;gap:8px;font-size:13px;color:var(--mute)}
+.top b{color:var(--text);font-size:15px}
+.msg{margin-top:4px;word-break:break-word}
+.empty{color:var(--mute);text-align:center;padding:40px 16px}
+label{display:block;font-size:14px;color:var(--mute);margin:14px 0 6px}
+input{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:6px;color:var(--text);padding:12px;font:inherit}
+input:focus,button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+.btn{width:100%;margin-top:16px;background:var(--acc);color:#1a1006;border:0;border-radius:6px;padding:13px;font:inherit;font-weight:700}
+.btn.alt{background:var(--panel);color:var(--text);border:1px solid var(--line);margin-top:8px}
+.hint{font-size:13px;color:var(--mute);margin-top:6px}
+.hide{display:none}
+</style>
+</head>
+<body>
+<header><h1>FunPay</h1><div id="st"><i></i><span>не запущено</span></div></header>
+<nav>
+  <button data-t="chats" class="on">Чаты</button>
+  <button data-t="log">Уведомления</button>
+  <button data-t="set">Настройки</button>
+</nav>
+<main>
+  <section id="chats"></section>
+  <section id="log" class="hide"></section>
+  <section id="set" class="hide">
+    <label for="key">golden_key (cookie с funpay.com)</label>
+    <input id="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <p class="hint">Cookie даёт доступ к твоему аккаунту. Хранится только на этом телефоне и никому не передаётся, кроме funpay.com.</p>
+    <label for="int">Проверять каждые (секунд, минимум 15)</label>
+    <input id="int" type="number" min="15" inputmode="numeric">
+    <button class="btn" id="save">Сохранить и запустить</button>
+    <button class="btn alt" id="test">Проверить уведомление</button>
+    <button class="btn alt" id="clr">Очистить историю</button>
+  </section>
+</main>
+
+<script>
+(function(){
+  var LS = window.localStorage;
+  var cfg = { key: LS.getItem('fp_key') || '', every: +LS.getItem('fp_int') || 30 };
+  var seen = JSON.parse(LS.getItem('fp_seen') || 'null');   // {chatId: lastMsgId}
+  var log = JSON.parse(LS.getItem('fp_log') || '[]');
+  var chats = [], timer = null, nid = 1;
+  var $ = function(s){ return document.querySelector(s); };
+  var Cap = window.Capacitor || {};
+  var P = Cap.Plugins || {};
+
+  function save(){
+    try{ LS.setItem('fp_seen', JSON.stringify(seen)); LS.setItem('fp_log', JSON.stringify(log.slice(0,100))); }catch(e){}
+  }
+  function status(cls, text){ var s=$('#st'); s.className=cls; s.lastChild.textContent=text; }
+  function el(tag, cls, text){ var e=document.createElement(tag); if(cls) e.className=cls; if(text!=null) e.textContent=text; return e; }
+
+  function card(name, text, time, unread){
+    var c = el('div', 'item' + (unread ? ' unread' : ''));
+    var t = el('div', 'top'); t.appendChild(el('b', '', name)); t.appendChild(el('span', '', time || ''));
+    c.appendChild(t); c.appendChild(el('div', 'msg', text));
+    return c;
+  }
+  function render(){
+    var a = $('#chats'); a.textContent = '';
+    if(!chats.length) a.appendChild(el('div','empty', cfg.key ? 'Чатов пока нет.' : 'Открой «Настройки» и вставь golden_key.'));
+    chats.forEach(function(c){ a.appendChild(card(c.name, c.text, c.time, c.unread)); });
+    var l = $('#log'); l.textContent = '';
+    if(!log.length) l.appendChild(el('div','empty','Здесь появятся отправленные уведомления.'));
+    log.forEach(function(n){ l.appendChild(card(n.name, n.text, n.time, false)); });
+  }
+
+  // ---- HTTP: в APK идёт через нативный слой (без CORS), в браузере — обычный fetch
+  function get(url){
+    var headers = { 'Cookie': 'golden_key=' + cfg.key, 'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36' };
+    if(P.CapacitorHttp){
+      return P.CapacitorHttp.get({ url: url, headers: headers, responseType: 'text' })
+        .then(function(r){ if(r.status !== 200) throw new Error('HTTP ' + r.status); return String(r.data); });
+    }
+    return fetch(url, { credentials: 'include' }).then(function(r){ return r.text(); });
+  }
+
+  // ---- Уведомления
+  function notify(text){
+    var L = P.LocalNotifications;
+    if(L){
+      return L.schedule({ notifications: [{ id: Math.floor(Date.now() / 1000) % 2147483000 + (nid++), title: 'НОВОЕ СООБЩЕНИЕ', body: text, largeBody: text, channelId: 'funpay_msgs', autoCancel: true }] });
+    }
+    if('Notification' in window && Notification.permission === 'granted'){
+      new Notification('НОВОЕ СООБЩЕНИЕ', { body: text });
+    }
+  }
+  function askPermission(){
+    if(P.LocalNotifications) return P.LocalNotifications.requestPermissions();
+    if('Notification' in window) return Notification.requestPermission();
+  }
+
+  function ensureChannel(){
+    var L = P.LocalNotifications;
+    if(L && L.createChannel){
+      try{ L.createChannel({ id: 'funpay_msgs', name: 'Сообщения FunPay', description: 'Новые сообщения в чатах', importance: 5, visibility: 1, vibration: true }); }catch(e){}
+    }
+  }
+
+  // ---- Проверка чатов
+  function parse(html){
+    var doc = new DOMParser().parseFromString(html, 'text/html');
+    return Array.prototype.map.call(doc.querySelectorAll('a.contact-item'), function(a){
+      var q = function(s){ var n=a.querySelector(s); return n ? n.textContent.trim() : ''; };
+      return { id: a.getAttribute('data-id'), msgId: a.getAttribute('data-node-msg') || a.getAttribute('data-user-msg') || '',
+               unread: a.classList.contains('unread'), name: q('.media-user-name'), text: q('.contact-item-message'), time: q('.contact-item-time') };
+    }).filter(function(c){ return c.id; });
+  }
+  function check(){
+    if(!cfg.key){ status('err','нет golden_key'); return; }
+    get('https://funpay.com/chat/').then(function(html){
+      var list = parse(html);
+      if(!list.length){ status('err','не вошли: проверь golden_key'); return; }
+      var first = (seen === null); if(first) seen = {};
+      list.forEach(function(c){
+        if(c.unread && seen[c.id] !== c.msgId && !first){
+          notify(c.text);
+          log.unshift({ name: c.name, text: c.text, time: new Date().toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'}) });
+        }
+        seen[c.id] = c.msgId;
+      });
+      chats = list; save(); render();
+      status('ok','работает · ' + new Date().toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',second:'2-digit'}));
+    }).catch(function(e){
+      status('err', (!P.CapacitorHttp && /fetch/i.test(e.message)) ? 'нужна сборка через Capacitor (CapacitorHttp)' : 'ошибка: ' + e.message);
+    });
+  }
+  // ---- Работа в фоне: постоянное уведомление + foreground-сервис (плагин @anuradev/capacitor-background-mode)
+  function keepAlive(){
+    var B = P.BackgroundMode;
+    if(!B) return;
+    try{
+      B.setSettings({ title: 'FunPay', text: 'Слежу за новыми сообщениями', hidden: false, silent: false, resume: true });
+      B.enable();
+      B.disableWebViewOptimizations();
+      B.isIgnoringBatteryOptimizations().then(function(r){ if(!r || !r.value) B.requestDisableBatteryOptimizations(); }).catch(function(){});
+    }catch(e){}
+  }
+  function start(){
+    keepAlive();
+    clearInterval(timer);
+    if(!cfg.key){ status('', 'не запущено'); return; }
+    check(); timer = setInterval(check, Math.max(15, cfg.every) * 1000);
+  }
+
+  // ---- UI
+  document.querySelectorAll('nav button').forEach(function(b){
+    b.addEventListener('click', function(){
+      document.querySelectorAll('nav button').forEach(function(x){ x.classList.toggle('on', x === b); });
+      ['chats','log','set'].forEach(function(id){ $('#'+id).classList.toggle('hide', id !== b.dataset.t); });
+    });
+  });
+  $('#key').value = cfg.key; $('#int').value = cfg.every;
+  $('#save').addEventListener('click', function(){
+    cfg.key = $('#key').value.trim(); cfg.every = Math.max(15, +$('#int').value || 30);
+    LS.setItem('fp_key', cfg.key); LS.setItem('fp_int', cfg.every);
+    seen = null; askPermission(); start();
+    document.querySelector('nav button[data-t="chats"]').click();
+  });
+  $('#test').addEventListener('click', function(){ Promise.resolve(askPermission()).then(function(){ notify('Так будет выглядеть сообщение'); }); });
+  $('#clr').addEventListener('click', function(){ log = []; save(); render(); });
+
+  ensureChannel(); askPermission(); render(); start();
+})();
+</script>
+</body>
+</html>
